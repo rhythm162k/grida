@@ -98,6 +98,8 @@ function stubAuthed(orgId = 7) {
 
 afterEach(() => {
   delete process.env.GG_REPLICATE_API_TOKEN;
+  delete process.env.GG_OPENROUTER_API_KEY;
+  vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
 
@@ -128,6 +130,44 @@ describe("methods.generateMusic", () => {
     expect(providerInput).not.toHaveProperty("image_inputs");
     expect(providerInput).not.toHaveProperty("language");
     expect(providerInput).not.toHaveProperty("negative_prompt");
+  });
+
+  it("routes through OpenRouter when GG_OPENROUTER_API_KEY is set", async () => {
+    process.env.GG_OPENROUTER_API_KEY = "test-openrouter-key";
+    const sseBody = [
+      'data: {"choices":[{"delta":{"audio":{"data":"SUQz"}}}]}',
+      'data: {"choices":[{"delta":{"audio":{"data":"Aw=="}}}]}',
+      "data: [DONE]",
+    ].join("\n");
+    const fetchMock = vi.fn<typeof fetch>(
+      async () => new Response(sseBody, { status: 200 })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      methods.generateMusic(7, "google/lyria-3-pro", {
+        prompt: "Warm analog synth",
+        images: ["https://example.test/ref.png"],
+        seed: 7,
+      })
+    ).resolves.toEqual({ url: "data:audio/mpeg;base64,SUQzAw==" });
+
+    expect(replicateMock.run).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    const parsedBody = JSON.parse(String(init?.body));
+    expect(parsedBody).toMatchObject({
+      model: "google/lyria-3-pro-preview",
+      modalities: ["text", "audio"],
+      audio: { format: "mp3" },
+      stream: true,
+      seed: 7,
+    });
+    expect(parsedBody.messages[0].content).toEqual([
+      { type: "text", text: "Warm analog synth" },
+      { type: "image_url", image_url: { url: "https://example.test/ref.png" } },
+    ]);
   });
 });
 

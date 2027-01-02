@@ -92,6 +92,36 @@ describe("POST /api/v1/ai/music/generations", () => {
     });
   });
 
+  it("accepts OpenRouter data:audio/mpeg;base64 URLs directly without fetching", async () => {
+    const bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03]);
+    const b64 = Buffer.from(bytes).toString("base64");
+    generateMusic.mockResolvedValue({
+      url: `data:audio/mpeg;base64,${b64}`,
+    });
+    const fetchSpy = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const { token } = await signGgToken("user-1", 7);
+    const response = await POST(
+      request(
+        { model_id: "google/lyria-3-pro", prompt: "Warm analog synth" },
+        token
+      )
+    );
+
+    expect(response.status).toBe(200);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await response.json()).toEqual({
+      model_id: "google/lyria-3-pro",
+      provider_id: "gg",
+      audio: {
+        base64: b64,
+        media_type: "audio/mpeg",
+        file_name: "lyria-3-pro.mp3",
+      },
+    });
+  });
+
   it("rejects non-MP3 bytes from the trusted delivery host", async () => {
     generateMusic.mockResolvedValue({
       url: "https://replicate.delivery/pbxt/test/music.mp3",

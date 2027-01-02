@@ -530,6 +530,111 @@ function normalizeImageUrl(image: ai.server.methods.ImageData): string {
   return `data:image/png;base64,${image.base64}`;
 }
 
+const OPENROUTER_CHAT_COMPLETIONS_URL =
+  "https://openrouter.ai/api/v1/chat/completions";
+
+const OPENROUTER_LYRIA_MODEL_MAP: Record<
+  ai.server.methods.MusicGenerationModelId,
+  string
+> = {
+  "google/lyria-3": "google/lyria-3-clip-preview",
+  "google/lyria-3-pro": "google/lyria-3-pro-preview",
+};
+
+function parseOpenRouterAudioSse(body: string): string {
+  const chunks: string[] = [];
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    let parsed: {
+      choices?: Array<{
+        delta?: { audio?: { data?: string } };
+        message?: { audio?: { data?: string } };
+      }>;
+    };
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    const choice = parsed.choices?.[0];
+    const data = choice?.delta?.audio?.data ?? choice?.message?.audio?.data;
+    if (typeof data === "string" && data.length > 0) {
+      chunks.push(data);
+    }
+  }
+  return chunks.join("");
+}
+
+async function runOpenRouterAudio(
+  ctx: ReplicateCallContext,
+  openRouterModel: string,
+  options: ai.server.methods.LyriaMusicOptions
+): Promise<string> {
+  const apiKey = process.env.GG_OPENROUTER_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      "GG_OPENROUTER_API_KEY is not set; cannot run OpenRouter audio generation."
+    );
+  }
+
+  const content =
+    options.images && options.images.length > 0
+      ? [
+          { type: "text", text: options.prompt },
+          ...options.images.map((url) => ({
+            type: "image_url",
+            image_url: { url },
+          })),
+        ]
+      : options.prompt;
+
+  const requestBody: Record<string, unknown> = {
+    model: openRouterModel,
+    messages: [{ role: "user", content }],
+    modalities: ["text", "audio"],
+    audio: { format: "mp3" },
+    stream: true,
+    ...(typeof options.seed === "number" && { seed: options.seed }),
+  };
+
+  return withTransaction(
+    { ...ctx, requestDigest: productDigest(requestBody) },
+    async () => {
+      const response = await fetch(OPENROUTER_CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "HTTP-Referer": "https://grida.co",
+          "X-Title": "Grida",
+        },
+        body: JSON.stringify(requestBody),
+      });
+
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        throw new Error(
+          `OpenRouter audio generation failed (${response.status}): ${text.slice(0, 200)}`
+        );
+      }
+
+      const text = await response.text();
+      const base64 = parseOpenRouterAudioSse(text);
+      if (!base64) {
+        throw new Error("OpenRouter audio generation returned no audio data.");
+      }
+
+      return {
+        result: `data:audio/mpeg;base64,${base64}`,
+        costMills: ctx.costMills,
+      };
+    }
+  );
+}
+
 export namespace methods {
   export async function upscale(
     organizationId: number,
@@ -560,28 +665,37 @@ export namespace methods {
     model_id: ai.server.methods.MusicGenerationModelId,
     options: ai.server.methods.LyriaMusicOptions
   ): Promise<ai.server.methods.MusicGenerationResult> {
+    const card = ai.audio.music.models[model_id];
+    const baseCtx: ReplicateCallContext = {
+      organizationId,
+      feature: "ai/music/generate",
+      model_id,
+      costMills: ai.toMills(card.pricing.usd),
+      authorizedMills: exactCostMills(Math.ceil(card.pricing.usd * 1000)),
+      expenseBoundMills: exactCostMills(Math.ceil(card.pricing.usd * 1000)),
+      tariffRevision: productDigest({
+        model: model_id,
+        pricing: card.pricing,
+      }),
+    };
+
+    if (process.env.GG_OPENROUTER_API_KEY?.trim()) {
+      const openRouterModel = OPENROUTER_LYRIA_MODEL_MAP[model_id];
+      const dataUrl = await runOpenRouterAudio(
+        baseCtx,
+        openRouterModel,
+        options
+      );
+      return { url: dataUrl };
+    }
+
     const input: Record<string, unknown> = { prompt: options.prompt };
     if (options.images && options.images.length > 0) {
       input.images = options.images;
     }
     if (typeof options.seed === "number") input.seed = options.seed;
 
-    const card = ai.audio.music.models[model_id];
-    const outputUrl = await runPrediction(
-      {
-        organizationId,
-        feature: "ai/music/generate",
-        model_id,
-        costMills: ai.toMills(card.pricing.usd),
-        authorizedMills: exactCostMills(Math.ceil(card.pricing.usd * 1000)),
-        expenseBoundMills: exactCostMills(Math.ceil(card.pricing.usd * 1000)),
-        tariffRevision: productDigest({
-          model: model_id,
-          pricing: card.pricing,
-        }),
-      },
-      input
-    );
+    const outputUrl = await runPrediction(baseCtx, input);
     return { url: outputUrl };
   }
 

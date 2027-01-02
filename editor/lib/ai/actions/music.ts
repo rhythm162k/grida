@@ -1,6 +1,6 @@
 "use server";
 
-/** AI music generation action — Google Lyria via Replicate. */
+/** AI music generation action — Google Lyria via OpenRouter (with Replicate fallback). */
 
 import { methods, withAiAuth, type AiActionResult } from "@/lib/ai/server";
 import ai from "@/lib/ai";

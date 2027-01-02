@@ -55,7 +55,24 @@ function replicateOutputUrl(value: string): URL {
   return url;
 }
 
+const DATA_URL_PREFIX = "data:audio/mpeg;base64,";
+
 async function readBoundedMusic(urlValue: string): Promise<Uint8Array> {
+  if (urlValue.startsWith(DATA_URL_PREFIX)) {
+    const base64 = urlValue.slice(DATA_URL_PREFIX.length);
+    const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+    if (bytes.byteLength === 0) {
+      throw new Error("OpenRouter returned an empty music output.");
+    }
+    if (bytes.byteLength > MAX_MUSIC_BYTES) {
+      throw new Error("OpenRouter music output exceeds the 32 MiB limit.");
+    }
+    if (!isMp3(bytes)) {
+      throw new Error("OpenRouter returned an invalid MP3 output.");
+    }
+    return bytes;
+  }
+
   let url = replicateOutputUrl(urlValue);
   // One deadline covers redirects and the response body. A fresh timeout per
   // hop would let a redirect chain multiply the route's memory/compute hold.
